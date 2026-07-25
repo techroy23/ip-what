@@ -1,0 +1,43 @@
+services:
+  ip-what:
+    build: .
+    container_name: ip-what
+    restart: unless-stopped
+    ports:
+      - "8081:8081"
+    volumes:
+      # Persistent MMDB cache — avoids re-downloading on restart
+      - ip-db-data:/data/db
+    environment:
+      # ── Primary: IP66 (country + ASN + continent + proxy/Tor detection) ──
+      # Single 17MB MMDB. Daily updates. CC BY 4.0. No auth needed.
+      # Source: https://ip66.dev
+      COUNTRY_DB_URL: "https://downloads.ip66.dev/db/ip66.mmdb"
+      ASN_DB_URL: ""
+      # ^ IP66 bundles country+ASN together, so no separate ASN DB needed
+
+      # ── City-level data: GeoLite2 (city/latlon/timezone) — v4+v6 ──────
+      # P3TERX mirror of official GeoLite2-City — 64MB, v4+v6 combined
+      # CC BY-SA 4.0 (MaxMind attribution included in response)
+      CITY_DB_URL: "https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-City.mmdb"
+
+      # ── IP type classification (residential/datacenter) ──────────────
+      # Umkus ip-index — 13MB, daily builds, GPL 3.0, no auth
+      # Provides hosting:0/1 flag to distinguish residential ISPs from datacenters
+      CLASSIFICATION_DB_URL: "https://github.com/Umkus/ip-index/releases/download/latest/ip-index.mmdb"
+
+      # ── Server settings ───────────────────────────────────────────────
+      HOST: "0.0.0.0"
+      PORT: "8081"
+      LOG_LEVEL: "INFO"
+
+    # Health check
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8081/health"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+volumes:
+  ip-db-data:
