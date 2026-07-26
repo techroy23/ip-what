@@ -18,8 +18,9 @@ curl http://localhost:8081/
 2. App detects your real public IP from Cloudflare headers (`CF-Connecting-IP` / `X-Real-IP` / `X-Forwarded-For`)
 3. Looks it up in **three local MMDB databases** (auto-downloaded on first start, cached in a Docker volume)
 4. Enriches with **ip.pn API** for IPv4 proxy/mobile/hosting flags (no rate limit, no auth)
-5. Derives IP type from combined signals across all sources
-6. Returns JSON with geolocation + classification
+5. Checks **dan.me.uk Tor exit list** for fastest and most comprehensive Tor node detection
+6. Derives IP type from combined signals across all sources (dan.me.uk → IP66 → Umkus → ip.pn priority)
+7. Returns JSON with geolocation + classification
 
 IPv4 and IPv6 both supported — the app detects whichever IP version you connect on.
 
@@ -27,7 +28,7 @@ IPv4 and IPv6 both supported — the app detects whichever IP version you connec
 
 ## Data Sources
 
-We use **four data sources**, each contributing different fields. Here's exactly what we use from each:
+We use **five data sources**, each contributing different fields. Here's exactly what we use from each:
 
 ### 1. IP66 (`ip66.dev`)
 - **License:** CC BY 4.0
@@ -92,6 +93,19 @@ We use **four data sources**, each contributing different fields. Here's exactly
 
   > **Note:** ip.pn is called asynchronously with a 5-second timeout. If it fails or is unreachable, the app gracefully falls back to local MMDB flags.
 
+### 5. dan.me.uk Tor Exit List
+- **License:** Free (public)
+- **URL:** `https://www.dan.me.uk/torlist/?full`
+- **Size:** ~230 KB (~7,400 exit IPs)
+- **Updates:** Every 30 minutes (cached for 24 hours in-app to respect rate limits)
+- **What we use:**
+  - Full IP list → highest-priority Tor detection signal
+  - If `visitor_ip` matches, IP is classified as `tor` **before** any other source is consulted
+
+  > **Tor detection priority:** dan.me.uk exact match → IP66 `is_tor_exit_node` → ip.pn `proxy` fallback. The first match wins and returns `ip_type: "tor"`. dan.me.uk is checked first because it's the most comprehensive and up-to-date free Tor exit list available.
+  
+  > **Why 24-hour cache?** dan.me.uk imposes a 30-minute rate limit per source IP — each VPS downloads fresh exit IPs once daily on the MMDB refresh cycle. Between updates, the cached list is loaded from disk (the Docker named volume persists it across restarts). If the download fails (rate-limited, network error), the app continues with the existing cache and retries on the next cycle.
+
 ---
 
 ## Response Fields
@@ -99,7 +113,7 @@ We use **four data sources**, each contributing different fields. Here's exactly
 | Field | Example | Source | Always present? |
 |-------|---------|--------|----------------|
 | `ip` | `203.177.x.x` | Request headers | ✅ Always |
-| `ip_type` | `residential` | Derived (IP66 + Umkus + ip.pn) | ✅ Always |
+| `ip_type` | `residential` | Derived (dan.me.uk + IP66 + Umkus + ip.pn) | ✅ Always |
 | `country_code` | `PH` | GeoLite2 / IP66 | ✅ (if data available) |
 | `country_name` | `Philippines` | GeoLite2 / IP66 | ✅ |
 | `continent_code` | `AS` | GeoLite2 / IP66 | ✅ |
@@ -124,22 +138,23 @@ We use **four data sources**, each contributing different fields. Here's exactly
 
 | Type | Meaning | Example | Derivation signals |
 |------|---------|---------|-------------------|
-| `tor` | Tor exit node | `185.220.101.x` | IP66 `is_tor_exit_node` |
+| `tor` | Tor exit node | `185.220.101.x` | dan.me.uk Tor exit list / IP66 `is_tor_exit_node` |
 | `vpn` | Known VPN exit node | `209.50.171.x` (Drei-K-Tech) | IP66 `is_anonymous_vpn` |
 | `proxy` | Open/public proxy | Various | IP66 `is_public_proxy` or ip.pn `proxy=true` |
 | `datacenter` | Cloud/hosting provider | AWS, Google, Hetzner | Umkus `hosting=1` or IP66 `is_hosting_provider` |
 | `residential` | Home broadband / mobile ISP | Globe, PLDT, Comcast | Umkus `hosting=0` + no proxy/vpn/tor flags |
 | `unknown` | Could not classify | — | None of the above |
 
-**Derivation priority:** `tor → vpn → proxy → datacenter → residential → unknown`
+**Derivation priority:** `tor (dan.me.uk) → tor (IP66) → vpn → proxy → datacenter → residential → unknown`
 
 ### `mobile`, `proxy`, `hosting` Derivation
 
 These boolean flags are populated from multiple sources in priority order:
 
-1. **ip.pn API** (IPv4 only) — returns all three directly. Most authoritative for IPv4.
-2. **IP66 anonymous_ip** (IPv4 + IPv6) — derives `proxy` from `is_tor_exit_node | is_anonymous_vpn | is_public_proxy`, `hosting` from `is_hosting_provider`
-3. **Umkus ip-index** (IPv4 + IPv6) — derives `hosting` from `hosting=1` classification
+1. **dan.me.uk Tor exit list** (IPv4 + IPv6) — if the IP matches, `proxy` is forcibly set to `false` since it's classified as `tor`, not a proxy.
+2. **ip.pn API** (IPv4 only) — returns all three directly. Most authoritative for IPv4 classification.
+3. **IP66 anonymous_ip** (IPv4 + IPv6) — derives `proxy` from `is_tor_exit_node | is_anonymous_vpn | is_public_proxy`, `hosting` from `is_hosting_provider`
+4. **Umkus ip-index** (IPv4 + IPv6) — derives `hosting` from `hosting=1` classification
 
 For IPv6, `mobile` always defaults to `false` since ip.pn doesn't support IPv6.
 
@@ -168,7 +183,7 @@ For IPv6, `mobile` always defaults to `false` since ip.pn doesn't support IPv6.
   "proxy": false,
   "hosting": false,
   "ip_type": "residential",
-  "source": "ip66.dev (CC BY 4.0), MaxMind GeoLite2 (CC BY-SA 4.0), Umkus/ip-index (GPL 3.0), ip.pn (free API)"
+  "source": "ip66.dev (CC BY 4.0), MaxMind GeoLite2 (CC BY-SA 4.0), Umkus/ip-index (GPL 3.0), ip.pn (free API), dan.me.uk Tor exit list"
 }
 ```
 
@@ -195,7 +210,7 @@ For IPv6, `mobile` always defaults to `false` since ip.pn doesn't support IPv6.
   "proxy": false,
   "hosting": false,
   "ip_type": "residential",
-  "source": "ip66.dev (CC BY 4.0), MaxMind GeoLite2 (CC BY-SA 4.0), Umkus/ip-index (GPL 3.0), ip.pn (free API)"
+  "source": "ip66.dev (CC BY 4.0), MaxMind GeoLite2 (CC BY-SA 4.0), Umkus/ip-index (GPL 3.0), ip.pn (free API), dan.me.uk Tor exit list"
 }
 ```
 
@@ -223,7 +238,7 @@ For IPv6, `mobile` always defaults to `false` since ip.pn doesn't support IPv6.
   "proxy": true,
   "hosting": false,
   "ip_type": "vpn",
-  "source": "ip66.dev (CC BY 4.0), MaxMind GeoLite2 (CC BY-SA 4.0), Umkus/ip-index (GPL 3.0), ip.pn (free API)"
+  "source": "ip66.dev (CC BY 4.0), MaxMind GeoLite2 (CC BY-SA 4.0), Umkus/ip-index (GPL 3.0), ip.pn (free API), dan.me.uk Tor exit list"
 }
 ```
 
@@ -250,10 +265,10 @@ For IPv6, `mobile` always defaults to `false` since ip.pn doesn't support IPv6.
   "region": "Brandenburg",
   "registered_country": "DE",
   "mobile": false,
-  "proxy": true,
+  "proxy": false,
   "hosting": false,
   "ip_type": "tor",
-  "source": "ip66.dev (CC BY 4.0), MaxMind GeoLite2 (CC BY-SA 4.0), Umkus/ip-index (GPL 3.0), ip.pn (free API)"
+  "source": "ip66.dev (CC BY 4.0), MaxMind GeoLite2 (CC BY-SA 4.0), Umkus/ip-index (GPL 3.0), ip.pn (free API), dan.me.uk Tor exit list"
 }
 ```
 
@@ -278,7 +293,7 @@ For IPv6, `mobile` always defaults to `false` since ip.pn doesn't support IPv6.
   "proxy": false,
   "hosting": true,
   "ip_type": "datacenter",
-  "source": "ip66.dev (CC BY 4.0), MaxMind GeoLite2 (CC BY-SA 4.0), Umkus/ip-index (GPL 3.0), ip.pn (free API)"
+  "source": "ip66.dev (CC BY 4.0), MaxMind GeoLite2 (CC BY-SA 4.0), Umkus/ip-index (GPL 3.0), ip.pn (free API), dan.me.uk Tor exit list"
 }
 ```
 
@@ -309,6 +324,7 @@ The app automatically reads `CF-Connecting-IP` (and falls back to `X-Real-IP` �
 | `COUNTRY_DB_URL` | *(empty)* | Custom IP66/country DB URL |
 | `CITY_DB_URL` | *(see above)* | Custom GeoLite2 city DB URL |
 | `CLASSIFICATION_DB_URL` | *(see above)* | Custom Umkus classification DB URL |
+| `TOR_EXIT_LIST_TTL` | `86400` | dan.me.uk cache TTL in seconds (24h default) |
 | `LOG_LEVEL` | `INFO` | Logging verbosity (`DEBUG` / `INFO` / `WARNING`) |
 
 ### Docker Compose
@@ -358,9 +374,10 @@ Returns:
   "databases": {
     "country_asn": true,
     "city": true,
-    "classification": true
+    "classification": true,
+    "tor_exit_list": true
   },
-  "loaded": ["country_asn", "city", "classification"]
+  "loaded": ["country_asn", "city", "classification", "tor_exit_list"]
 }
 ```
 
@@ -376,11 +393,13 @@ ip-what/
 ├── requirements.txt     # Python dependencies
 ├── .env.example         # Environment variable reference
 ├── README.md            # This file
-└── utils/
-    ├── __init__.py
-    ├── downloader.py    # Async MMDB downloader with ETag/age caching
-    ├── geoip.py         # GeoIP engine — maxminddb wrapper with multi-DB merge
-    └── test_downloader.py  # 14-test suite covering all downloader edge cases
+├── utils/
+│   ├── __init__.py
+│   ├── downloader.py    # Async MMDB downloader + dan.me.uk Tor exit list downloader
+│   ├── geoip.py         # GeoIP engine — maxminddb wrapper with multi-DB merge
+│   └── test_downloader.py  # 14-test suite covering all downloader edge cases
+└── scripts/
+    └── batch_test.py    # 92 IP batch test suite for regression testing
 ```
 
 ---
@@ -435,6 +454,7 @@ This project uses data from multiple sources with specific attribution requireme
 2. **MaxMind GeoLite2** — Licensed under CC BY-SA 4.0. Attribution: `MaxMind GeoLite2 (CC BY-SA 4.0)`
 3. **Umkus ip-index** — Licensed under GPL 3.0. Attribution: `Umkus/ip-index (GPL 3.0)`
 4. **ip.pn** — Free API. Attribution: `ip.pn (free API)`
+5. **dan.me.uk Tor exit list** — Free public list. Attribution: `dan.me.uk Tor exit list`
 
 All attributions are automatically included in the `source` field of every API response.
 

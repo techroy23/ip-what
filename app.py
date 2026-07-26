@@ -34,7 +34,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from utils.downloader import download_all_dbs, cleanup_stale_files
+from utils.downloader import download_all_dbs, download_tor_exit_list, cleanup_stale_files
 from utils.geoip import GeoIPEngine
 
 # ── Config ──────────────────────────────────────────────────────────────────
@@ -63,6 +63,7 @@ logger = logging.getLogger("ip-what")
 
 geoip = GeoIPEngine()
 http_session: aiohttp.ClientSession | None = None
+tor_exit_ips: set[str] = set()
 
 
 # ── Lifespan ────────────────────────────────────────────────────────────────
@@ -70,7 +71,7 @@ http_session: aiohttp.ClientSession | None = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global http_session
+    global http_session, tor_exit_ips
     logger.info("Starting ip-what")
     http_session = aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=5),
@@ -90,6 +91,15 @@ async def lifespan(app: FastAPI):
     geoip.load("city", db_paths.get("city"))
     geoip.load("classification", db_paths.get("classification"))
     cleanup_stale_files(DB_DIR)
+
+    # Download Tor exit list (non-critical — IP66 fallback if this fails)
+    tor_exit_path = DB_DIR / "tor_exit_list.txt"
+    try:
+        tor_exit_ips = await download_tor_exit_list(tor_exit_path)
+        logger.info("Loaded %d Tor exit IPs", len(tor_exit_ips))
+    except Exception as exc:
+        logger.warning("Failed to load Tor exit list: %s", exc)
+        tor_exit_ips = set()
 
     available = []
     if geoip.has_country:
@@ -202,17 +212,23 @@ def _derive_ip_type(
     country_record: dict | None,
     classification_record: dict | None,
     ippn_data: dict | None = None,
+    ip_str: str | None = None,
 ) -> str:
     """Determine the type of IP (residential/datacenter/vpn/tor/proxy/unknown).
 
     Priority order (highest first):
-      1. Tor exit node
-      2. Anonymous VPN
-      3. Public proxy
-      4. Hosting/datacenter
-      5. Residential
-      6. Unknown
+      1. Tor exit node (dan.me.uk list)
+      2. Tor exit node (IP66)
+      3. Anonymous VPN
+      4. Public proxy
+      5. Hosting/datacenter
+      6. Residential
+      7. Unknown
     """
+    # 0. Check dan.me.uk Tor exit list (most authoritative Tor source)
+    if ip_str and tor_exit_ips and ip_str in tor_exit_ips:
+        return "tor"
+
     # 1. Check IP66 security flags (strongest signal — works for v4+v6)
     if country_record and "anonymous_ip" in country_record:
         anon = country_record["anonymous_ip"]
@@ -409,7 +425,25 @@ def _derive_flags(
         mobile = ippn_data.get("mobile", False)
         proxy = ippn_data.get("proxy", False)
         hosting = ippn_data.get("hosting", False)
-        # If ip.pn returned success, trust it fully
+
+        # Cross-validate with local MMDBs — ip.pn occasionally gets it wrong
+        # (e.g., marks a datacenter IP as mobile, or misses hosting flag)
+        if classification_record and classification_record.get("hosting") == 1:
+            hosting = True  # Umkus says it's hosting → trust that
+            mobile = False  # A datacenter IP cannot be mobile
+
+        if country_record and "anonymous_ip" in country_record:
+            anon = country_record["anonymous_ip"]
+            if any([
+                anon.get("is_tor_exit_node"),
+                anon.get("is_public_proxy"),
+                anon.get("is_anonymous_vpn"),
+            ]):
+                proxy = True
+            if anon.get("is_hosting_provider"):
+                hosting = True
+                mobile = False
+
         return mobile, proxy, hosting
 
     # 2. Derive from local MMDBs (works for both IPv4 and IPv6)
@@ -469,10 +503,10 @@ async def geolocate_me(request: Request):
     result["hosting"] = hosting
 
     # IP type classification
-    result["ip_type"] = _derive_ip_type(country_record, classification_record, ippn_data)
+    result["ip_type"] = _derive_ip_type(country_record, classification_record, ippn_data, ip_str=visitor_ip)
 
     # Source attribution
-    sources = ["ip66.dev (CC BY 4.0)", "MaxMind GeoLite2 (CC BY-SA 4.0)", "Umkus/ip-index (GPL 3.0)", "ip.pn (free API)"]
+    sources = ["ip66.dev (CC BY 4.0)", "MaxMind GeoLite2 (CC BY-SA 4.0)", "Umkus/ip-index (GPL 3.0)", "ip.pn (free API)", "dan.me.uk Tor exit list"]
     result["source"] = ", ".join(sources)
 
     # Strip host flag from IP type display if ip.pn already provided it
