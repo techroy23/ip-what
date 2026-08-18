@@ -125,6 +125,11 @@ app = FastAPI(
     version="3.0.0",
     description="Visitor IP geolocation — detects your IP and returns location data + IP type",
     lifespan=lifespan,
+    # Hide auto-generated API docs / schema — this is an unauthenticated
+    # public API; no OpenAPI surface should be exposed.
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
 )
 
 # ── Security headers middleware ─────────────────────────────────────────
@@ -484,17 +489,28 @@ async def geolocate_me(request: Request):
     enriches it with local MMDB lookups + ip.pn API for proxy flags.
     """
     visitor_ip = _get_visitor_ip(request)
+    return JSONResponse(await _lookup_geo(visitor_ip))
 
+
+# ── Shared lookup logic ─────────────────────────────────────────────────────
+
+
+async def _lookup_geo(ip_str: str) -> dict:
+    """Return full geolocation + classification for a single IP string.
+
+    Shared by GET / (visitor IP) and GET /info/{ip} (explicit IP) so both
+    produce identical, consistent responses.
+    """
     # Pre-fetch MMDB records for this IP
-    country_record = geoip.lookup("country", visitor_ip)
-    classification_record = geoip.lookup("classification", visitor_ip)
+    country_record = geoip.lookup("country", ip_str)
+    classification_record = geoip.lookup("classification", ip_str)
 
-    # Primary lookup — full geo + classification
-    result = {"ip": visitor_ip}
-    result.update(_geoip_extract(visitor_ip))
+    # Full geo + classification
+    result = {"ip": ip_str}
+    result.update(_geoip_extract(ip_str))
 
     # ip.pn enrichment for IPv4 → mobile/proxy/hosting booleans
-    ippn_data = await _fetch_ip_pn(visitor_ip)
+    ippn_data = await _fetch_ip_pn(ip_str)
     mobile, proxy, hosting = _derive_flags(
         country_record, classification_record, ippn_data
     )
@@ -503,17 +519,43 @@ async def geolocate_me(request: Request):
     result["hosting"] = hosting
 
     # IP type classification
-    result["ip_type"] = _derive_ip_type(country_record, classification_record, ippn_data, ip_str=visitor_ip)
+    result["ip_type"] = _derive_ip_type(country_record, classification_record, ippn_data, ip_str=ip_str)
 
     # Source attribution
     sources = ["ip66.dev (CC BY 4.0)", "MaxMind GeoLite2 (CC BY-SA 4.0)", "Umkus/ip-index (GPL 3.0)", "ip.pn (free API)", "dan.me.uk Tor exit list"]
     result["source"] = ", ".join(sources)
 
-    # Strip host flag from IP type display if ip.pn already provided it
-    if "hosting" in result and result.get("ip_type") == "datacenter":
-        pass  # redundant but fine
+    return _clean_result(result)
 
-    return JSONResponse(_clean_result(result))
+
+PUBLIC_IP_HELP = (
+    "Path must be a public IP address (IPv4 or IPv6). "
+    "Private, loopback, link-local, reserved, and multicast ranges are rejected."
+)
+
+
+@app.get("/info/{ip}")
+async def geolocate_ip(ip: str):
+    """Returns geolocation + IP type for an explicit public IP address.
+
+    Only accepts reachable public IPs (IPv4 or IPv6). Private/reserved
+    ranges are rejected with 400 to avoid acting as an internal-range oracle.
+    """
+    try:
+        parsed = ipaddress.ip_address(ip)
+    except ValueError:
+        return JSONResponse(
+            {"error": "invalid_ip", "detail": f"'{ip}' is not a valid IP address."},
+            status_code=400,
+        )
+
+    if not parsed.is_global:
+        return JSONResponse(
+            {"error": "non_public_ip", "detail": PUBLIC_IP_HELP},
+            status_code=400,
+        )
+
+    return JSONResponse(await _lookup_geo(str(parsed)))
 
 
 @app.get("/health")

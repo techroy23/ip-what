@@ -427,7 +427,10 @@ Before building this, I downloaded **12 MMDBs from 8 providers** and probed ~227
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/` | Your IP's geolocation + classification |
+| `GET` | `/info/{ip}` | Geolocation + classification for an explicit **public** IP (IPv4 or IPv6) |
 | `GET` | `/health` | Database health status |
+
+> `/info/{ip}` only accepts **public** IPs. Private, loopback, link-local, CGNAT, multicast, and documentation ranges return `400 {"error": "non_public_ip"}`. Invalid literals return `400 {"error": "invalid_ip"}`.
 
 ### Simulating IPs for testing
 
@@ -437,11 +440,20 @@ The app reads Cloudflare/proxy headers. You can simulate any IP locally with:
 # Test a specific IP
 curl -H "CF-Connecting-IP: 209.50.171.41" http://localhost:8081/
 
-# Test IPv6
-curl -H "CF-Connecting-IP: XXXX:XXXX:XXXX:XXXX:XXXX:XXXX:XXXX:XXXX" http://localhost:8081/
+# Look up any public IP directly (no header spoofing needed)
+curl http://localhost:8081/info/8.8.8.8
+curl http://localhost:8081/info/209.50.171.41
+
+# IPv6 works too — URL-encode the colons if your client needs it
+curl http://localhost:8081/info/2606%3A4700%3A4700%3A%3A1111
+
+# Invalid / non-public IPs are rejected
+curl http://localhost:8081/info/notanip       # 400 invalid_ip
+curl http://localhost:8081/info/192.168.1.1   # 400 non_public_ip
 
 # Test your deployed instance (replace with your domain)
 curl https://your-domain.com/
+curl https://your-domain.com/info/8.8.8.8
 ```
 
 ---
