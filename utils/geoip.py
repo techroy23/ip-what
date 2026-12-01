@@ -32,15 +32,19 @@ class GeoIPEngine:
             db_type: One of 'country', 'asn', 'city'.
             db_path: Path to the .mmdb file, or None to skip.
         """
+        previous_reader = self._readers[db_type]
         if db_path is None or not db_path.exists():
-            self._readers[db_type] = None
-            if db_type in self._readers:
+            if previous_reader is None:
+                self._readers[db_type] = None
                 logger.info("No %s DB — %s lookups will return None", db_type, db_type)
+            else:
+                logger.warning("No replacement %s DB; keeping the current reader", db_type)
             return
 
+        replacement_reader = None
         try:
-            self._readers[db_type] = maxminddb.open_database(str(db_path))
-            metadata = self._readers[db_type].metadata()
+            replacement_reader = maxminddb.open_database(str(db_path))
+            metadata = replacement_reader.metadata()
             logger.info(
                 "Loaded %s DB: %s v%s (%d records, built %s)",
                 db_type,
@@ -50,8 +54,17 @@ class GeoIPEngine:
                 metadata.build_epoch,
             )
         except Exception as exc:
+            if replacement_reader is not None:
+                replacement_reader.close()
             logger.error("Failed to load %s DB from %s: %s", db_type, db_path, exc)
-            self._readers[db_type] = None
+            return
+
+        self._readers[db_type] = replacement_reader
+        if previous_reader is not None:
+            try:
+                previous_reader.close()
+            except Exception:
+                logger.warning("Failed to close previous %s DB reader", db_type)
 
     def lookup(self, db_type: str, ip_str: str) -> dict | None:
         """Look up an IP address in the specified database.

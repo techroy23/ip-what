@@ -13,8 +13,11 @@ Sources available (swap via .env):
 import asyncio
 import hashlib
 import logging
+import os
+import tempfile
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 import aiohttp
 
@@ -115,10 +118,23 @@ async def download_db(url: str | None, db_path: Path, force: bool = False) -> Pa
                             db_path.name, actual, expected,
                         )
 
-                # Write to temp then atomically rename
-                tmp = db_path.with_suffix(db_path.suffix + ".tmp")
-                tmp.write_bytes(content)
-                tmp.rename(db_path)
+                # Write to a unique temp file in the destination directory,
+                # then atomically replace the old database on Windows and POSIX.
+                temporary_path = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="wb",
+                        prefix=f"{db_path.name}.",
+                        suffix=".tmp",
+                        dir=db_path.parent,
+                        delete=False,
+                    ) as temporary_file:
+                        temporary_file.write(content)
+                        temporary_path = Path(temporary_file.name)
+                    os.replace(temporary_path, db_path)
+                finally:
+                    if temporary_path is not None:
+                        temporary_path.unlink(missing_ok=True)
 
                 # Save ETag if present
                 etag = resp.headers.get("ETag")
@@ -201,17 +217,26 @@ async def download_all_dbs(config: dict, db_dir: Path, force: bool = False) -> d
 
 # ── Tor exit list ────────────────────────────────────────────────────────────
 
+
+class TorExitListDownloadResult(NamedTuple):
+    """Tor exit IPs and whether the list is current rather than stale fallback."""
+
+    ip_addresses: set[str]
+    list_is_current: bool
+
+
 TOR_EXIT_TTL = 24 * 60 * 60  # 24-hour cache
 
 
 async def download_tor_exit_list(
     file_path: Path,
     force: bool = False,
-) -> set[str]:
+) -> TorExitListDownloadResult:
     """Download dan.me.uk Tor exit IP list and cache it for 24 hours.
 
-    Returns a set of exit node IPv4 addresses. Returns an empty set
-    on failure (non-critical — we fall back to IP66 Tor detection).
+    Returns parsed IPs and whether the data is current. A failed download may
+    return a stale cached list with ``list_is_current=False``. This keeps a
+    valid empty current list distinct from an empty result after failure.
     """
     file_path = file_path.resolve()
     file_path.parent.mkdir(parents=True, exist_ok=True)
@@ -224,7 +249,7 @@ async def download_tor_exit_list(
             age = TOR_EXIT_TTL + 1
         if age < TOR_EXIT_TTL:
             logger.info("Using cached Tor exit list (age=%.1fh)", age / 3600)
-            return _load_tor_set(file_path)
+            return TorExitListDownloadResult(_load_tor_set(file_path), True)
 
     url = "https://www.dan.me.uk/torlist/?full"
     logger.info("Downloading Tor exit list from %s", url)
@@ -237,19 +262,32 @@ async def download_tor_exit_list(
             async with session.get(url) as resp:
                 resp.raise_for_status()
                 text = await resp.text()
-                tmp = file_path.with_suffix(file_path.suffix + ".tmp")
-                tmp.write_text(text)
-                tmp.rename(file_path)
+                temporary_path = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="w",
+                        encoding="utf-8",
+                        prefix=f"{file_path.name}.",
+                        suffix=".tmp",
+                        dir=file_path.parent,
+                        delete=False,
+                    ) as temporary_file:
+                        temporary_file.write(text)
+                        temporary_path = Path(temporary_file.name)
+                    os.replace(temporary_path, file_path)
+                finally:
+                    if temporary_path is not None:
+                        temporary_path.unlink(missing_ok=True)
                 count = len([l for l in text.splitlines() if l.strip() and not l.startswith("#")])
                 logger.info("Downloaded %d Tor exit IPs", count)
-                return _load_tor_set(file_path)
+                return TorExitListDownloadResult(_load_tor_set(file_path), True)
 
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
         logger.error("Failed to download Tor exit list: %s", exc)
         if file_path.exists():
             logger.warning("Falling back to stale Tor exit list")
-            return _load_tor_set(file_path)
-        return set()
+            return TorExitListDownloadResult(_load_tor_set(file_path), False)
+        return TorExitListDownloadResult(set(), False)
 
 
 def _load_tor_set(file_path: Path) -> set[str]:

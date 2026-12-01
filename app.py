@@ -19,13 +19,16 @@ Attribution:
   Proxy flags from ip.pn (free API)
 """
 
+import asyncio
 import ipaddress
 import logging
 import os
 import sys
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urljoin
+from zoneinfo import ZoneInfo
 
 import aiohttp
 import uvicorn
@@ -59,6 +62,81 @@ logging.basicConfig(
 )
 logger = logging.getLogger("ip-what")
 
+MANILA_TIMEZONE = ZoneInfo("Asia/Manila")
+
+
+def next_database_refresh(current_time: datetime) -> datetime:
+    """Return the next strictly-future Monday at midnight in Manila time."""
+    if current_time.tzinfo is None or current_time.utcoffset() is None:
+        raise ValueError("current_time must be timezone-aware")
+
+    manila_time = current_time.astimezone(MANILA_TIMEZONE)
+    days_until_monday = (7 - manila_time.weekday()) % 7
+    scheduled_time = manila_time.replace(
+        hour=0, minute=0, second=0, microsecond=0
+    ) + timedelta(days=days_until_monday)
+
+    if scheduled_time <= manila_time:
+        scheduled_time += timedelta(days=7)
+
+    return scheduled_time
+
+
+def _database_url_config() -> dict[str, str | None]:
+    """Build the configured MMDB URL mapping used at startup and refresh."""
+    return {
+        "country_db_url": COUNTRY_DB_URL or None,
+        "asn_db_url": ASN_DB_URL or None,
+        "city_db_url": CITY_DB_URL or None,
+        "classification_db_url": CLASSIFICATION_DB_URL or None,
+    }
+
+
+async def _refresh_database_data() -> None:
+    """Force-refresh data files and replace any MMDB readers that loaded."""
+    global tor_exit_ips
+
+    logger.info("Starting scheduled database refresh")
+    db_paths = await download_all_dbs(
+        _database_url_config(), DB_DIR, force=True
+    )
+    for database_type, database_path in db_paths.items():
+        if database_path is not None:
+            geoip.load(database_type, database_path)
+
+    cleanup_stale_files(DB_DIR)
+
+    tor_exit_path = DB_DIR / "tor_exit_list.txt"
+    try:
+        tor_download_result = await download_tor_exit_list(
+            tor_exit_path, force=True
+        )
+        if tor_download_result.list_is_current or tor_download_result.ip_addresses:
+            tor_exit_ips = tor_download_result.ip_addresses
+        logger.info("Loaded %d Tor exit IPs", len(tor_exit_ips))
+    except Exception as exc:
+        logger.warning("Failed to refresh Tor exit list: %s", exc)
+
+    logger.info("Scheduled database refresh complete")
+
+
+async def _weekly_database_refresh_loop() -> None:
+    """Refresh geolocation databases every Monday at 00:00 Manila time."""
+    while True:
+        current_time = datetime.now(MANILA_TIMEZONE)
+        scheduled_time = next_database_refresh(current_time)
+        seconds_until_refresh = (scheduled_time - current_time).total_seconds()
+        logger.info(
+            "Next database refresh: %s (Asia/Manila)",
+            scheduled_time.isoformat(),
+        )
+        await asyncio.sleep(max(seconds_until_refresh, 0))
+
+        try:
+            await _refresh_database_data()
+        except Exception:
+            logger.exception("Scheduled database refresh failed")
+
 # ── Globals ─────────────────────────────────────────────────────────────────
 
 geoip = GeoIPEngine()
@@ -78,12 +156,7 @@ async def lifespan(app: FastAPI):
         headers={"User-Agent": "ip-what/1.0"},
     )
 
-    config = {
-        "country_db_url": COUNTRY_DB_URL or None,
-        "asn_db_url": ASN_DB_URL or None,
-        "city_db_url": CITY_DB_URL or None,
-        "classification_db_url": CLASSIFICATION_DB_URL or None,
-    }
+    config = _database_url_config()
 
     db_paths = await download_all_dbs(config, DB_DIR)
     geoip.load("country", db_paths.get("country"))
@@ -95,7 +168,8 @@ async def lifespan(app: FastAPI):
     # Download Tor exit list (non-critical — IP66 fallback if this fails)
     tor_exit_path = DB_DIR / "tor_exit_list.txt"
     try:
-        tor_exit_ips = await download_tor_exit_list(tor_exit_path)
+        tor_download_result = await download_tor_exit_list(tor_exit_path)
+        tor_exit_ips = tor_download_result.ip_addresses
         logger.info("Loaded %d Tor exit IPs", len(tor_exit_ips))
     except Exception as exc:
         logger.warning("Failed to load Tor exit list: %s", exc)
@@ -109,13 +183,21 @@ async def lifespan(app: FastAPI):
     if geoip.has_classification:
         available.append("classification")
     logger.info("Available lookups: %s", ", ".join(available) or "NONE!")
+    refresh_task = asyncio.create_task(
+        _weekly_database_refresh_loop(),
+        name="weekly-database-refresh",
+    )
+    try:
+        yield
+    finally:
+        refresh_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await refresh_task
 
-    yield
-
-    if http_session:
-        await http_session.close()
-    geoip.close()
-    logger.info("Shut down")
+        if http_session:
+            await http_session.close()
+        geoip.close()
+        logger.info("Shut down")
 
 
 # ── App ─────────────────────────────────────────────────────────────────────
