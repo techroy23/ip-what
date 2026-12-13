@@ -6,6 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # ── Python ──────────────────────────────────────────────────────────────
+ENV PYTHONDONTWRITEBYTECODE=1
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
@@ -21,9 +22,9 @@ VOLUME /data/db
 # ── Non-root user (defense-in-depth) ──────────────────────────────────
 RUN adduser --disabled-password --gecos '' appuser \
     && mkdir -p /data/db \
-    && chown -R appuser:appuser /data/db /app
+    && chown -R appuser:appuser /data/db
 USER appuser
 
-EXPOSE 8081
+EXPOSE 3000
 
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8081"]
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "3000"]

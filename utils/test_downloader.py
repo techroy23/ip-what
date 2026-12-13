@@ -19,10 +19,12 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 # ── Ensure the project root is on sys.path so we can import utils ──────
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from utils import downloader
 from utils.downloader import CACHE_TTL, download_db, cleanup_stale_files
 
 logging.basicConfig(
@@ -37,6 +39,14 @@ logging.getLogger("aiohttp").setLevel(logging.WARNING)
 
 TEST_CONTENT = b"A" * (16 * 1024)  # 16 KiB synthetic MMDB
 TEST_ETAG = '"test-abc-123"'
+REAL_VALIDATOR = downloader._usable_mmdb
+
+
+def fixture_validator(path):
+    # Synthetic fixtures test transport and cache behavior; invalid files
+    # still exercise the real MMDB reader.
+    return path.read_bytes() in (TEST_CONTENT, b"stale data") or REAL_VALIDATOR(path)
+
 
 
 async def test_server_handler(request):
@@ -75,6 +85,18 @@ async def test_server_handler(request):
             body=TEST_CONTENT,
             headers={"X-Checksum-Sha256": "0" * 64},
         )
+
+    if path == "/invalid-then-valid":
+        count = request.app["retry_state"]["count"]
+        request.app["retry_state"]["count"] += 1
+        return web.Response(body=b"bad database" if count == 0 else TEST_CONTENT)
+
+    if path == "/oversized-chunked":
+        response = web.StreamResponse()
+        await response.prepare(request)
+        await response.write(b"A" * 1024)
+        await response.write_eof()
+        return response
 
     # /slow — take 0.5 s before responding (simulate slow CDN)
     if path == "/slow":
@@ -192,7 +214,7 @@ async def test_404_fallback(server_url, tmp: Path):
     dest.write_bytes(TEST_CONTENT)
     old_mtime = dest.stat().st_mtime
 
-    result = await download_db(f"{server_url}/notfound", dest)
+    result = await download_db(f"{server_url}/notfound", dest, force=True)
     if result == dest:
         # Content should still be the old data (not modified)
         assert dest.read_bytes() == TEST_CONTENT
@@ -243,15 +265,45 @@ async def test_url_none(server_url, tmp: Path):
 
 
 async def test_empty_response(server_url, tmp: Path):
-    """9. Zero-byte response → file saved but probably corrupt."""
     dest = tmp / "empty.mmdb"
-    result = await download_db(f"{server_url}/empty", dest)
-    assert result == dest
-    content = dest.read_bytes()
-    if len(content) == 0:
-        ok("empty response: zero-byte file saved (caller must validate)")
-    else:
-        fail("empty response: expected zero-byte file")
+    assert await download_db(f"{server_url}/empty", dest) is None
+    assert not dest.exists()
+    assert not list(tmp.glob("*.tmp"))
+    ok("empty response rejected; no temporary file left")
+
+
+async def test_invalid_retry(server_url, tmp: Path):
+    dest = tmp / "retry.mmdb"
+    assert await download_db(f"{server_url}/invalid-then-valid", dest) == dest
+    assert dest.read_bytes() == TEST_CONTENT
+    ok("invalid first response retried successfully")
+
+
+async def test_invalid_preserves_cache(server_url, tmp: Path):
+    dest = tmp / "preserve.mmdb"
+    dest.write_bytes(TEST_CONTENT)
+    assert await download_db(f"{server_url}/empty", dest, force=True) == dest
+    assert dest.read_bytes() == TEST_CONTENT
+    ok("invalid responses preserve usable cache")
+
+
+async def test_oversized_response(server_url, tmp: Path):
+    dest = tmp / "oversized.mmdb"
+    with patch.object(downloader, "MAX_MMDB_BYTES", 512):
+        for endpoint in ("default", "oversized-chunked"):
+            assert await download_db(f"{server_url}/{endpoint}", dest) is None
+            assert not dest.exists()
+            assert not list(tmp.glob("*.tmp"))
+    ok("oversized fixed and chunked responses rejected")
+
+
+async def test_corrupt_fresh_cache(server_url, tmp: Path):
+    dest = tmp / "corrupt.mmdb"
+    dest.write_bytes(b"not a database")
+    assert not REAL_VALIDATOR(dest)
+    assert await download_db(f"{server_url}/default", dest) == dest
+    assert dest.read_bytes() == TEST_CONTENT
+    ok("fresh but corrupt cache replaced")
 
 
 async def test_cleanup_stale(server_url, tmp: Path):
@@ -380,6 +432,7 @@ async def main():
 
     # ── Start test HTTP server ──
     app = web.Application()
+    app["retry_state"] = {"count": 0}
     app.router.add_get("/{tail:.*}", test_server_handler)
     runner = web.AppRunner(app)
     await runner.setup()
@@ -407,6 +460,10 @@ async def main():
             ("SHA-256 header mismatch",            test_sha256_mismatch),
             ("URL is None → graceful skip",        test_url_none),
             ("Empty response (zero bytes)",        test_empty_response),
+            ("Invalid download retry", test_invalid_retry),
+            ("Preserve valid cache", test_invalid_preserves_cache),
+            ("Oversized responses", test_oversized_response),
+            ("Corrupt fresh cache", test_corrupt_fresh_cache),
             ("cleanup_stale_files (orphans)",      test_cleanup_stale),
             ("Multi-worker .tmp rename race",      test_simultaneous_rename_race),
             ("Permission denied path",             test_permission_denied),
@@ -417,9 +474,10 @@ async def main():
             sub = Path(tempfile.mkdtemp(dir=test_base, prefix=f"{fn.__name__}-"))
             print(f"\n── [{label}] ──")
             try:
-                await fn(server_url, sub)
+                with patch.object(downloader, "_usable_mmdb", fixture_validator):
+                    await fn(server_url, sub)
             except Exception as e:
-                print(f"  💥 EXCEPTION — {e.__class__.__name__}: {e}")
+                fail(f"{e.__class__.__name__}: {e}")
 
     finally:
         shutil.rmtree(test_base, ignore_errors=True)

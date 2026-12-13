@@ -20,6 +20,7 @@ Attribution:
 """
 
 import asyncio
+import json
 import ipaddress
 import logging
 import os
@@ -49,8 +50,9 @@ CITY_DB_URL = os.getenv("CITY_DB_URL", "")
 CLASSIFICATION_DB_URL = os.getenv("CLASSIFICATION_DB_URL", "")
 IPPN_API_BASE = os.getenv("IPPN_API_BASE", "https://ip.pn/json/")
 HOST = os.getenv("HOST", "0.0.0.0")
-PORT = int(os.getenv("PORT", "8081"))
+PORT = int(os.getenv("PORT", "3000"))
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+MAX_ENRICHMENT_BYTES = 64 * 1024
 
 # ── Logging ─────────────────────────────────────────────────────────────────
 
@@ -153,7 +155,8 @@ async def lifespan(app: FastAPI):
     logger.info("Starting ip-what")
     http_session = aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=5),
-        headers={"User-Agent": "ip-what/1.0"},
+        headers={"User-Agent": "ip-what/1.0", "Accept-Encoding": "identity"},
+        auto_decompress=False,
     )
 
     config = _database_url_config()
@@ -222,14 +225,13 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request, call_next):
         response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Permitted-Cross-Domain-Policies"] = "none"
         return response
 
-
-app.add_middleware(SecurityHeadersMiddleware)
 
 # Permissive CORS — this is a public API meant to be called from anywhere.
 # If you need to restrict origins, set the CORS_ORIGINS env var.
@@ -239,6 +241,7 @@ app.add_middleware(
     allow_methods=["GET"],
     allow_headers=["*"],
 )
+app.add_middleware(SecurityHeadersMiddleware)
 
 
 def _get_visitor_ip(request: Request) -> str:
@@ -262,6 +265,20 @@ def _get_visitor_ip(request: Request) -> str:
     )
 
 
+def _parse_public_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Normalize a globally routable unicast address, without scope IDs."""
+    if "%" in value:
+        raise ValueError("Scoped addresses are not supported")
+    parsed = ipaddress.ip_address(value)
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped:
+        parsed = parsed.ipv4_mapped
+    if (not parsed.is_global or parsed.is_multicast or parsed.is_reserved
+            or parsed.is_loopback or parsed.is_link_local or parsed.is_unspecified
+            or (isinstance(parsed, ipaddress.IPv6Address) and parsed.is_site_local)):
+        raise ValueError("Non-public IP address")
+    return parsed
+
+
 async def _fetch_ip_pn(ip_str: str) -> dict | None:
     """Query ip.pn API for IPv4 proxy/mobile/hosting flags.
 
@@ -270,7 +287,7 @@ async def _fetch_ip_pn(ip_str: str) -> dict | None:
     """
     # Skip IPv6 — ip.pn doesn't support it
     try:
-        ip_obj = ipaddress.ip_address(ip_str)
+        ip_obj = _parse_public_ip(ip_str)
         if isinstance(ip_obj, ipaddress.IPv6Address):
             return None
     except ValueError:
@@ -281,7 +298,20 @@ async def _fetch_ip_pn(ip_str: str) -> dict | None:
         async with http_session.get(url) as resp:
             if resp.status != 200:
                 return None
-            data = await resp.json()
+            if resp.headers.get("Content-Encoding", "identity").lower() != "identity":
+                return None
+            if resp.content_type != "application/json" and not resp.content_type.endswith("+json"):
+                return None
+            if resp.content_length is not None and resp.content_length > MAX_ENRICHMENT_BYTES:
+                return None
+            body = bytearray()
+            async for chunk in resp.content.iter_chunked(8192):
+                if len(body) + len(chunk) > MAX_ENRICHMENT_BYTES:
+                    return None
+                body.extend(chunk)
+            data = json.loads(body)
+            if not isinstance(data, dict):
+                return None
             if data.get("status") != "success":
                 return None
             return {
@@ -571,7 +601,14 @@ async def geolocate_me(request: Request):
     enriches it with local MMDB lookups + ip.pn API for proxy flags.
     """
     visitor_ip = _get_visitor_ip(request)
-    return JSONResponse(await _lookup_geo(visitor_ip))
+    try:
+        parsed = _parse_public_ip(visitor_ip)
+    except ValueError:
+        return JSONResponse(
+            {"error": "non_public_ip", "detail": PUBLIC_IP_HELP},
+            status_code=400,
+        )
+    return JSONResponse(await _lookup_geo(str(parsed)))
 
 
 # ── Shared lookup logic ─────────────────────────────────────────────────────
@@ -624,14 +661,16 @@ async def geolocate_ip(ip: str):
     ranges are rejected with 400 to avoid acting as an internal-range oracle.
     """
     try:
-        parsed = ipaddress.ip_address(ip)
+        ipaddress.ip_address(ip)
     except ValueError:
         return JSONResponse(
             {"error": "invalid_ip", "detail": f"'{ip}' is not a valid IP address."},
             status_code=400,
         )
 
-    if not parsed.is_global:
+    try:
+        parsed = _parse_public_ip(ip)
+    except ValueError:
         return JSONResponse(
             {"error": "non_public_ip", "detail": PUBLIC_IP_HELP},
             status_code=400,
