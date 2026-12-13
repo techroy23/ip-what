@@ -155,7 +155,8 @@ async def lifespan(app: FastAPI):
     logger.info("Starting ip-what")
     http_session = aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=5),
-        headers={"User-Agent": "ip-what/1.0"},
+        headers={"User-Agent": "ip-what/1.0", "Accept-Encoding": "identity"},
+        auto_decompress=False,
     )
 
     config = _database_url_config()
@@ -296,6 +297,8 @@ async def _fetch_ip_pn(ip_str: str) -> dict | None:
     try:
         async with http_session.get(url) as resp:
             if resp.status != 200:
+                return None
+            if resp.headers.get("Content-Encoding", "identity").lower() != "identity":
                 return None
             if resp.content_type != "application/json" and not resp.content_type.endswith("+json"):
                 return None
