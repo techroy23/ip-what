@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import aiohttp
+import maxminddb
 
 logger = logging.getLogger("ip-db.downloader")
 
@@ -36,140 +37,136 @@ def _hash_path(db_path: Path) -> Path:
     return db_path.with_suffix(db_path.suffix + ".sha256")
 
 
+MAX_MMDB_BYTES = 256 * 1024 * 1024
+MAX_TOR_LIST_BYTES = 4 * 1024 * 1024
+DOWNLOAD_ATTEMPTS = 2
+
+
+class InvalidDownload(ValueError):
+    """An upstream response is too large or cannot be used."""
+
+
+def _usable_mmdb(path: Path) -> bool:
+    """Check the MMDB structure and sample lookups, not its authenticity."""
+    try:
+        with maxminddb.open_database(str(path)) as reader:
+            metadata = reader.metadata()
+            if (metadata.node_count <= 0 or metadata.ip_version not in (4, 6)
+                    or metadata.record_size not in (24, 28, 32)):
+                return False
+            tree_size = metadata.node_count * metadata.record_size // 4
+            if path.stat().st_size <= tree_size + 16:
+                return False
+            for ip in ("1.1.1.1", "8.8.8.8", "9.9.9.9"):
+                reader.get(ip)
+            if metadata.ip_version == 6:
+                for ip in ("2001:4860:4860::8888", "2606:4700:4700::1111"):
+                    reader.get(ip)
+        return True
+    except Exception as exc:
+        logger.warning("Unusable MMDB %s: %s", path.name, exc)
+        return False
+
+
+def _check_content_length(response, limit: int) -> None:
+    if response.content_length is not None and response.content_length > limit:
+        raise InvalidDownload("Content-Length exceeds download limit")
+
+
 async def download_db(url: str | None, db_path: Path, force: bool = False) -> Path | None:
-    """Download an MMDB file if cached copy is stale or missing.
-
-    Args:
-        url: Download URL. If None or empty, skip.
-        db_path: Where to save the file.
-        force: If True, always re-download.
-
-    Returns:
-        Path to the MMDB file, or None if url was empty.
-    """
+    """Stream, validate and atomically install a usable MMDB; retry invalid data."""
     if not url:
         return None
-
     db_path = db_path.resolve()
-
-    # Create parent directory if it doesn't exist
     try:
         db_path.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         logger.error("Cannot create directory %s: %s", db_path.parent, exc)
         return None
 
-    # Check if cached copy is fresh enough
-    if not force:
+    cached_ok = db_path.is_file() and _usable_mmdb(db_path)
+    if cached_ok and not force:
         try:
-            has_cached = db_path.exists()
-        except OSError:
-            has_cached = False
-        if has_cached:
-            now = time.time()
-            try:
-                age = now - db_path.stat().st_mtime
-            except OSError:
-                age = CACHE_TTL + 1  # Force re-download if we can't stat
-            if age < CACHE_TTL:
-                logger.info("Using cached %s (age=%.1fh)", db_path.name, age / 3600)
+            if time.time() - db_path.stat().st_mtime < CACHE_TTL:
+                logger.info("Using cached %s", db_path.name)
                 return db_path
+        except OSError:
+            pass
 
-    logger.info("Downloading %s → %s", url, db_path)
     headers = {}
     etag_file = _etag_path(db_path)
-    try:
-        has_etag = etag_file.exists()
-    except OSError:
-        has_etag = False
-    if has_etag:
+    if cached_ok:
         try:
-            headers["If-None-Match"] = etag_file.read_text().strip()
+            if etag_file.is_file():
+                headers["If-None-Match"] = etag_file.read_text().strip()
         except OSError:
-            pass  # Non-critical — proceed without ETag
+            pass
 
-    try:
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=120),
-            headers={"User-Agent": "ip-what/1.0"},
-        ) as session:
-            async with session.get(url, headers=headers) as resp:
-                if resp.status == 304:
-                    logger.info("ETag match — %s unchanged", db_path.name)
-                    # Touch the file so mtime updates
-                    try:
-                        db_path.touch()
-                        return db_path
-                    except OSError:
-                        pass  # Non-critical — serve the file anyway
-                    return db_path
-
-                resp.raise_for_status()
-                content = await resp.read()
-
-                # Verify SHA-256 if provided as a separate header
-                sha256_header = resp.headers.get("X-Checksum-Sha256")
-                if sha256_header:
-                    actual = hashlib.sha256(content).hexdigest()
-                    expected = sha256_header.strip().lower()
-                    if actual != expected:
-                        logger.warning(
-                            "SHA-256 mismatch for %s: got %s, expected %s",
-                            db_path.name, actual, expected,
-                        )
-
-                # Write to a unique temp file in the destination directory,
-                # then atomically replace the old database on Windows and POSIX.
-                temporary_path = None
-                try:
+    for attempt in range(DOWNLOAD_ATTEMPTS):
+        temporary_path = None
+        try:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=120),
+                headers={"User-Agent": "ip-what/1.0"},
+            ) as session:
+                async with session.get(url, headers=headers if attempt == 0 else {}) as resp:
+                    if resp.status == 304:
+                        if db_path.is_file() and _usable_mmdb(db_path):
+                            db_path.touch()
+                            return db_path
+                        raise InvalidDownload("304 without a usable cached database")
+                    resp.raise_for_status()
+                    _check_content_length(resp, MAX_MMDB_BYTES)
+                    digest = hashlib.sha256()
+                    size = 0
                     with tempfile.NamedTemporaryFile(
-                        mode="wb",
-                        prefix=f"{db_path.name}.",
-                        suffix=".tmp",
-                        dir=db_path.parent,
-                        delete=False,
+                        mode="wb", prefix=f"{db_path.name}.", suffix=".tmp",
+                        dir=db_path.parent, delete=False,
                     ) as temporary_file:
-                        temporary_file.write(content)
                         temporary_path = Path(temporary_file.name)
+                        async for chunk in resp.content.iter_chunked(64 * 1024):
+                            size += len(chunk)
+                            if size > MAX_MMDB_BYTES:
+                                raise InvalidDownload("MMDB exceeds download limit")
+                            digest.update(chunk)
+                            temporary_file.write(chunk)
+
+                    if not _usable_mmdb(temporary_path):
+                        raise InvalidDownload("Downloaded file failed MMDB usability checks")
+                    checksum = resp.headers.get("X-Checksum-Sha256")
+                    actual = digest.hexdigest()
+                    if checksum and actual != checksum.strip().lower():
+                        logger.warning(
+                            "SHA-256 mismatch for %s (expected %s, got %s); "
+                            "accepting structurally usable database per policy",
+                            db_path.name, checksum, actual,
+                        )
                     os.replace(temporary_path, db_path)
-                finally:
-                    if temporary_path is not None:
-                        temporary_path.unlink(missing_ok=True)
+                    # Sidecar failures must not invalidate a successfully installed DB.
+                    try:
+                        etag = resp.headers.get("ETag")
+                        if etag:
+                            etag_file.write_text(etag)
+                        else:
+                            etag_file.unlink(missing_ok=True)
+                        _hash_path(db_path).write_text(actual)
+                    except OSError as exc:
+                        logger.warning("Could not update cache metadata: %s", exc)
+                    logger.info("Downloaded %s (%.1f MB)", db_path.name, size / 1_048_576)
+                    return db_path
+        except (InvalidDownload, aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            logger.warning("Download attempt %d/%d failed for %s: %s",
+                           attempt + 1, DOWNLOAD_ATTEMPTS, db_path.name, exc)
+        finally:
+            if temporary_path is not None:
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Could not remove temporary file %s", temporary_path)
 
-                # Save ETag if present
-                etag = resp.headers.get("ETag")
-                if etag:
-                    etag_file.write_text(etag)
-
-                # Save expected SHA-256 from Content-Disposition or known source
-                sha_file = _hash_path(db_path)
-                if sha256_header:
-                    sha_file.write_text(sha256_header)
-
-                logger.info(
-                    "Downloaded %s (%.1f MB)", db_path.name, len(content) / 1_048_576
-                )
-                return db_path
-
-    except aiohttp.ClientResponseError as exc:
-        if exc.status == 404:
-            logger.error("URL not found (404): %s", url)
-        else:
-            logger.error("HTTP %d downloading %s: %s", exc.status, url, exc)
-    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-        logger.error("Failed to download %s: %s", url, exc)
-    except OSError as exc:
-        logger.error("File I/O error writing %s: %s", db_path, exc)
-
-    # Fall back to cached copy even if stale
-    try:
-        has_cache_fallback = db_path.exists()
-    except OSError:
-        has_cache_fallback = False
-    if has_cache_fallback:
-        logger.warning("Falling back to stale cache for %s", db_path.name)
+    if db_path.is_file() and _usable_mmdb(db_path):
+        logger.warning("Falling back to usable stale cache for %s", db_path.name)
         return db_path
-
     return None
 
 
@@ -261,7 +258,13 @@ async def download_tor_exit_list(
         ) as session:
             async with session.get(url) as resp:
                 resp.raise_for_status()
-                text = await resp.text()
+                _check_content_length(resp, MAX_TOR_LIST_BYTES)
+                body = bytearray()
+                async for chunk in resp.content.iter_chunked(64 * 1024):
+                    if len(body) + len(chunk) > MAX_TOR_LIST_BYTES:
+                        raise InvalidDownload("Tor list exceeds download limit")
+                    body.extend(chunk)
+                text = body.decode("utf-8")
                 temporary_path = None
                 try:
                     with tempfile.NamedTemporaryFile(
@@ -282,7 +285,7 @@ async def download_tor_exit_list(
                 logger.info("Downloaded %d Tor exit IPs", count)
                 return TorExitListDownloadResult(_load_tor_set(file_path), True)
 
-    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as exc:
         logger.error("Failed to download Tor exit list: %s", exc)
         if file_path.exists():
             logger.warning("Falling back to stale Tor exit list")
