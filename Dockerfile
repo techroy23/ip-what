@@ -25,6 +25,6 @@ RUN adduser --disabled-password --gecos '' appuser \
     && chown -R appuser:appuser /data/db
 USER appuser
 
-EXPOSE 8081
+EXPOSE 3000
 
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8081"]
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "3000"]
