@@ -69,6 +69,8 @@ def _usable_mmdb(path: Path) -> bool:
 
 
 def _check_content_length(response, limit: int) -> None:
+    if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+        raise InvalidDownload("Unexpected compressed response")
     if response.content_length is not None and response.content_length > limit:
         raise InvalidDownload("Content-Length exceeds download limit")
 
@@ -107,7 +109,8 @@ async def download_db(url: str | None, db_path: Path, force: bool = False) -> Pa
         try:
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=120),
-                headers={"User-Agent": "ip-what/1.0"},
+                headers={"User-Agent": "ip-what/1.0", "Accept-Encoding": "identity"},
+                auto_decompress=False,
             ) as session:
                 async with session.get(url, headers=headers if attempt == 0 else {}) as resp:
                     if resp.status == 304:
@@ -254,7 +257,9 @@ async def download_tor_exit_list(
     try:
         async with aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=120),
-            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"},
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+                     "Accept-Encoding": "identity"},
+            auto_decompress=False,
         ) as session:
             async with session.get(url) as resp:
                 resp.raise_for_status()
