@@ -337,11 +337,14 @@ The app automatically reads `CF-Connecting-IP` (and falls back to `X-Real-IP` â†
 
 ### Docker Compose
 
+The service uses Docker's built-in `bridge` network (`network_mode: bridge`) rather than creating a Compose project network. Reverse proxies should connect using the published host port; the default bridge does not provide Compose service-name DNS.
+
 ```yaml
 version: "3.8"
 services:
   ip-what:
     build: .
+    network_mode: bridge
     ports:
       - "${IP_WHAT_BIND_IP:-0.0.0.0}:${IP_WHAT_HOST_PORT:-3000}:3000"
     environment:
