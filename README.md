@@ -311,6 +311,10 @@ Databases auto-download on first start and cache in a Docker volume (~94 MB tota
 
 ### Behind Cloudflare
 
+For Cloudflare → Zoraxy → Docker deployments, keep the existing forwarded-header priority. The reverse proxy must overwrite untrusted client-supplied forwarding headers and prevent direct access to the origin. Set `IP_WHAT_BIND_IP=127.0.0.1` in Compose's `.env` only when Zoraxy can reach the host loopback; otherwise use an appropriate private bind address and firewall restrictions. The default bind remains `0.0.0.0` for compatibility. Both lookup endpoints reject non-public IP addresses, and responses use `Cache-Control: no-store`.
+
+Database updates are streamed (256 MiB maximum), checked for readable MMDB metadata and sample lookups, and atomically installed. Unusable downloads are retried once; a usable stale cache is retained on failure. A checksum mismatch is logged but does not reject a structurally usable database; this is not a guarantee of integrity. Tor list and enrichment response ceilings are 4 MiB and 64 KiB respectively. Upstreams must support uncompressed responses.
+
 The app automatically reads `CF-Connecting-IP` (and falls back to `X-Real-IP` → `X-Forwarded-For`). No config needed. The real visitor IP is extracted before any lookup happens.
 
 ### Configuration via environment variables
