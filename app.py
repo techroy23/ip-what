@@ -50,7 +50,7 @@ CITY_DB_URL = os.getenv("CITY_DB_URL", "")
 CLASSIFICATION_DB_URL = os.getenv("CLASSIFICATION_DB_URL", "")
 IPPN_API_BASE = os.getenv("IPPN_API_BASE", "https://ip.pn/json/")
 HOST = os.getenv("HOST", "0.0.0.0")
-PORT = int(os.getenv("PORT", "8081"))
+PORT = int(os.getenv("PORT", "3000"))
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 MAX_ENRICHMENT_BYTES = 64 * 1024
 
