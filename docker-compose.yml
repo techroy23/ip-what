@@ -12,7 +12,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
     ports:
       # Keep existing reachability by default; use 127.0.0.1 for a host-local proxy.
-      - "${IP_WHAT_BIND_IP:-0.0.0.0}:8081:8081"
+      - "${IP_WHAT_BIND_IP:-0.0.0.0}:${IP_WHAT_HOST_PORT:-3000}:3000"
     volumes:
       # Persistent MMDB cache — avoids re-downloading on restart
       - ip-db-data:/data/db
@@ -36,12 +36,12 @@ services:
 
       # ── Server settings ───────────────────────────────────────────────
       HOST: "0.0.0.0"
-      PORT: "8081"
+      PORT: "3000"
       LOG_LEVEL: "INFO"
 
     # Health check
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:8081/health"]
+      test: ["CMD", "curl", "-sf", "http://localhost:3000/health"]
       interval: 60s
       timeout: 5s
       retries: 3
