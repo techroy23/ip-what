@@ -6,6 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # ── Python ──────────────────────────────────────────────────────────────
+ENV PYTHONDONTWRITEBYTECODE=1
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
@@ -21,7 +22,7 @@ VOLUME /data/db
 # ── Non-root user (defense-in-depth) ──────────────────────────────────
 RUN adduser --disabled-password --gecos '' appuser \
     && mkdir -p /data/db \
-    && chown -R appuser:appuser /data/db /app
+    && chown -R appuser:appuser /data/db
 USER appuser
 
 EXPOSE 8081
