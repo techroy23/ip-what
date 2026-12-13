@@ -6,8 +6,8 @@ Self-hosted IP geolocation + IP type classification. Hit the root URL and it aut
 
 ```bash
 docker compose up -d
-# Visit http://localhost:8081/ or point your domain at it
-curl http://localhost:8081/
+# Visit http://localhost:3000/ or point your domain at it
+curl http://localhost:3000/
 ```
 
 ---
@@ -309,6 +309,8 @@ docker compose up -d
 
 Databases auto-download on first start and cache in a Docker volume (~94 MB total). Startup takes ~5-10 seconds on first run (downloading DBs), instant on subsequent runs.
 
+The container listens on port `3000` by default. To avoid a conflict with other apps, set `IP_WHAT_HOST_PORT=3001` (or another free port) in your Compose `.env` file. This changes only the published host port; the container port and internal health check remain `3000`. Configure your reverse proxy to use the published port when connecting through the host, or port `3000` when connecting directly to the container.
+
 ### Behind Cloudflare
 
 For Cloudflare → Zoraxy → Docker deployments, keep the existing forwarded-header priority. The reverse proxy must overwrite untrusted client-supplied forwarding headers and prevent direct access to the origin. Set `IP_WHAT_BIND_IP=127.0.0.1` in Compose's `.env` only when Zoraxy can reach the host loopback; otherwise use an appropriate private bind address and firewall restrictions. The default bind remains `0.0.0.0` for compatibility. Both lookup endpoints reject non-public IP addresses, and responses use `Cache-Control: no-store`.
@@ -322,7 +324,9 @@ The app automatically reads `CF-Connecting-IP` (and falls back to `X-Real-IP` �
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HOST` | `0.0.0.0` | Bind address |
-| `PORT` | `8081` | HTTP port |
+| `PORT` | `3000` | HTTP port for standalone Python execution; Docker listens on 3000 internally |
+| `IP_WHAT_HOST_PORT` | `3000` | Published Docker host port |
+| `IP_WHAT_BIND_IP` | `0.0.0.0` | Published Docker bind address |
 | `DB_DIR` | `/data/db` | MMDB cache directory |
 | `IPPN_API_BASE` | `https://ip.pn/json/` | ip.pn API base URL |
 | `COUNTRY_DB_URL` | *(empty)* | Custom IP66/country DB URL |
@@ -339,16 +343,16 @@ services:
   ip-what:
     build: .
     ports:
-      - "8081:8081"
+      - "${IP_WHAT_BIND_IP:-0.0.0.0}:${IP_WHAT_HOST_PORT:-3000}:3000"
     environment:
-      PORT: "8081"
+      PORT: "3000"
       COUNTRY_DB_URL: "https://downloads.ip66.dev/db/ip66.mmdb"
       CITY_DB_URL: "https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-City.mmdb"
       CLASSIFICATION_DB_URL: "https://github.com/Umkus/ip-index/releases/download/latest/ip-index.mmdb"
     volumes:
       - ip-db-data:/data/db
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:8081/health"]
+      test: ["CMD", "curl", "-sf", "http://localhost:3000/health"]
       interval: 60s
       timeout: 5s
       retries: 3
@@ -364,7 +368,7 @@ volumes:
 
 ```bash
 # Check local container health
-curl http://localhost:8081/health
+curl http://localhost:3000/health
 
 # Or via your deployed domain
 curl https://your-domain.com/health
@@ -442,18 +446,18 @@ The app reads Cloudflare/proxy headers. You can simulate any IP locally with:
 
 ```bash
 # Test a specific IP
-curl -H "CF-Connecting-IP: 209.50.171.41" http://localhost:8081/
+curl -H "CF-Connecting-IP: 209.50.171.41" http://localhost:3000/
 
 # Look up any public IP directly (no header spoofing needed)
-curl http://localhost:8081/info/8.8.8.8
-curl http://localhost:8081/info/209.50.171.41
+curl http://localhost:3000/info/8.8.8.8
+curl http://localhost:3000/info/209.50.171.41
 
 # IPv6 works too — URL-encode the colons if your client needs it
-curl http://localhost:8081/info/2606%3A4700%3A4700%3A%3A1111
+curl http://localhost:3000/info/2606%3A4700%3A4700%3A%3A1111
 
 # Invalid / non-public IPs are rejected
-curl http://localhost:8081/info/notanip       # 400 invalid_ip
-curl http://localhost:8081/info/192.168.1.1   # 400 non_public_ip
+curl http://localhost:3000/info/notanip       # 400 invalid_ip
+curl http://localhost:3000/info/192.168.1.1   # 400 non_public_ip
 
 # Test your deployed instance (replace with your domain)
 curl https://your-domain.com/
@@ -490,9 +494,9 @@ docker compose up -d
 Check logs: `docker logs ip-what`.
 
 ### "I see private Docker IP (172.x.x.x)"
-That's correct — locally with `curl http://localhost:8081/` there's no Cloudflare proxy, so the app sees the Docker bridge IP. Use the `CF-Connecting-IP` header to simulate:
+That's correct — locally with `curl http://localhost:3000/` there's no Cloudflare proxy, so the app sees the Docker bridge IP. Use the `CF-Connecting-IP` header to simulate:
 ```bash
-curl -H "CF-Connecting-IP: 8.8.8.8" http://localhost:8081/
+curl -H "CF-Connecting-IP: 8.8.8.8" http://localhost:3000/
 ```
 
 ### "Country + city don't match (e.g., DE country with Ashburn city)"
