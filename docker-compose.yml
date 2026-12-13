@@ -2,6 +2,7 @@ services:
   ip-what:
     build: .
     container_name: ip-what
+    network_mode: bridge
     restart: unless-stopped
     read_only: true
     cap_drop:
