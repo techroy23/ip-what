@@ -39,6 +39,7 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from utils.downloader import download_all_dbs, download_tor_exit_list, cleanup_stale_files
+from utils.access import AccessLog, note
 from utils.geoip import GeoIPEngine
 
 # ── Config ──────────────────────────────────────────────────────────────────
@@ -59,7 +60,7 @@ MAX_ENRICHMENT_BYTES = 64 * 1024
 logging.basicConfig(
     level=getattr(logging, LOG_LEVEL, logging.INFO),
     format="%(asctime)s  %(name)-20s %(levelname)-8s %(message)s",
-    datefmt="%H:%M:%S",
+    datefmt="%Y-%m-%dT%H:%M:%S%z",
     stream=sys.stdout,
 )
 logger = logging.getLogger("ip-what")
@@ -265,6 +266,9 @@ def _get_visitor_ip(request: Request) -> str:
     )
 
 
+app.add_middleware(AccessLog, resolve=_get_visitor_ip)
+
+
 def _parse_public_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     """Normalize a globally routable unicast address, without scope IDs."""
     if "%" in value:
@@ -297,6 +301,7 @@ async def _fetch_ip_pn(ip_str: str) -> dict | None:
     try:
         async with http_session.get(url) as resp:
             if resp.status != 200:
+                note(issue="upstream_http_error", upstream_status=resp.status)
                 return None
             if resp.headers.get("Content-Encoding", "identity").lower() != "identity":
                 return None
@@ -321,7 +326,7 @@ async def _fetch_ip_pn(ip_str: str) -> dict | None:
                 "type": data.get("type"),
             }
     except Exception as exc:
-        logger.debug("ip.pn lookup failed for %s: %s", ip_str, exc)
+        note(issue="upstream_timeout" if isinstance(exc, TimeoutError) else "upstream_error")
         return None
 
 
@@ -604,6 +609,7 @@ async def geolocate_me(request: Request):
     try:
         parsed = _parse_public_ip(visitor_ip)
     except ValueError:
+        note(invalid_visitor=True)
         return JSONResponse(
             {"error": "non_public_ip", "detail": PUBLIC_IP_HELP},
             status_code=400,
@@ -644,6 +650,8 @@ async def _lookup_geo(ip_str: str) -> dict:
     sources = ["ip66.dev (CC BY 4.0)", "MaxMind GeoLite2 (CC BY-SA 4.0)", "Umkus/ip-index (GPL 3.0)", "ip.pn (free API)", "dan.me.uk Tor exit list"]
     result["source"] = ", ".join(sources)
 
+    if result.get("country_code"):
+        note(lookup_country=result["country_code"])
     return _clean_result(result)
 
 
@@ -663,6 +671,7 @@ async def geolocate_ip(ip: str):
     try:
         ipaddress.ip_address(ip)
     except ValueError:
+        note(invalid_target=True)
         return JSONResponse(
             {"error": "invalid_ip", "detail": f"'{ip}' is not a valid IP address."},
             status_code=400,
@@ -671,6 +680,7 @@ async def geolocate_ip(ip: str):
     try:
         parsed = _parse_public_ip(ip)
     except ValueError:
+        note(invalid_target=True)
         return JSONResponse(
             {"error": "non_public_ip", "detail": PUBLIC_IP_HELP},
             status_code=400,
@@ -703,5 +713,6 @@ if __name__ == "__main__":
         host=HOST,
         port=PORT,
         log_level=LOG_LEVEL.lower(),
+        access_log=False,
         reload=False,
     )

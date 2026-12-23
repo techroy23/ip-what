@@ -504,3 +504,16 @@ curl -H "CF-Connecting-IP: 8.8.8.8" http://localhost:3000/
 
 ### "Country + city don't match (e.g., DE country with Ashburn city)"
 This is expected for VPN/proxy IPs — see the `registered_country` field explanation above. The physical location (GeoLite2) may differ from the registry country (RIPE/ARIN/etc.).
+
+## Reading request logs
+
+Run `docker logs --since 10m -f ip-what`. Look for **reason** on a 400.
+For example, private_ip means the address was understood but is not public.
+invalid_forwarded_ip means the selected header could not be parsed.
+For /info/{ip}, the reason describes the address in the URL.
+
+Compare **peer** (connection as reported by ASGI) with **ip** (selected visitor)
+and **source** (where it came from). Forwarded values can be spoofed. A flag is
+a clue to investigate, never proof of an attack. Check proxy logs for confirmation.
+Successful /health calls are quiet. Use /health for availability checks.
+See TECHNICAL.md for thresholds and repeat summaries.

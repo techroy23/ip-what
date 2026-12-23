@@ -86,7 +86,8 @@ class GeoIPEngine:
             # Invalid IP string
             return None
         except Exception as exc:
-            logger.warning("Lookup error in %s DB for %s: %s", db_type, ip_str, exc)
+            from utils.access import note
+            note(issue="database_error", database=db_type, db_error=type(exc).__name__)
             return None
 
     def close(self) -> None:

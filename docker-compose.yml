@@ -39,6 +39,10 @@ services:
       HOST: "0.0.0.0"
       PORT: "3000"
       LOG_LEVEL: "INFO"
+      # Per-minute logging thresholds only. No traffic is blocked.
+      LOG_REQUEST_LIMIT: "120"
+      LOG_ERROR_LIMIT: "20"
+      LOG_PATH_LIMIT: "10"
 
     # Health check
     healthcheck:
